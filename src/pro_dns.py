@@ -980,7 +980,16 @@ class ProDnsServer:
             "upstream_errors", "dot_no_token", "doh_forbidden", "truncated_udp",
             "over_quota", "policy_updates", "policy_errors", "activity_posts", "activity_post_errors",
             "acl_sync_waits", "acl_sync_timeouts",
+            "acl_route_rechecks", "acl_answer_changes", "health_cycles", "health_errors",
+            "nginx_reloads", "nginx_reload_errors",
         ))
+        self.servfail_reasons = dict.fromkeys((
+            "no_catalog", "no_mirror", "noworker", "over_quota", "dedicated_acl",
+            "upstream_error", "upstream_response",
+        ), 0)
+        self.last_policy_ok = self.last_activity_ok = self.last_health_end = None
+        self.health_duration_ms = self.acl_wait_ms = self.acl_max_ms = 0.0
+        self.probe_stats = {}
         self.recent_idents = OrderedDict()  # key -> last_seen (для метрики активных токенов)
         self._max_recent_idents = 100000
 
@@ -1086,6 +1095,10 @@ class ProDnsServer:
                 ))
 
         self.health.forget_missing(set(self.all_worker_ips))
+        keep = {self.entry_ip(ip) for ip in self.all_worker_ips}
+        self.probe_stats = {ip: stat for ip, stat in self.probe_stats.items()
+                            if ip in keep and stat["exit"] in self.all_worker_ips
+                            and self.entry_ip(stat["exit"]) == ip}
         if self.tier == "free":
             self._update_nginx_recovery(time.monotonic())
         healthy = [w for w in workers if self.route_healthy(w["ip"])]
@@ -1340,10 +1353,28 @@ class ProDnsServer:
 
     async def forward(self, wire: bytes, tcp_fallback: bool, q: dnscommon.Question = None) -> bytes:
         try:
-            return await self.upstream.query(wire, tcp_fallback=tcp_fallback)
+            response = await self.upstream.query(wire, tcp_fallback=tcp_fallback)
         except Exception:
             self.counters["upstream_errors"] += 1
+            self.servfail_reasons["upstream_error"] += 1
             return dnscommon.build_servfail(wire, q=q)
+        if response and dnscommon.response_rcode(response) == dnscommon.RCODE_SERVFAIL:
+            self.servfail_reasons["upstream_response"] += 1
+        return response
+
+    def _after_acl(self, q, ident, policy):
+        """Repeat only selection, without consuming another rate-limit token or posting activity."""
+        if policy is not self.policy:
+            current = (self.identify_token(ident.key, ident.client_ip) if ident.kind == "token"
+                       else self.identify_ip(ident.client_ip))
+            if (not current.known or current.mode == "deny"
+                    or current.user["user_id"] != ident.user["user_id"]):
+                return D_REFUSED, "revoked"
+            if current.mode == "plain":
+                return D_FORWARD, "plain"
+            ident = current
+        action, detail, _ = self._route_proxy(q, ident, time.monotonic())
+        return action, detail
 
     async def resolve(self, wire: bytes, ident: Identity, transport: str, tcp_fallback: bool = True,
                       q: dnscommon.Question = None):
@@ -1399,6 +1430,7 @@ class ProDnsServer:
                     await asyncio.sleep(.05)
                 else:
                     self.counters[D_SERVFAIL] += 1
+                    self.servfail_reasons["dedicated_acl"] += 1
                     return dnscommon.build_servfail(wire, q=q)
         # дальше запрос легитимен — учитываем активность (в Pro; admin_only-сервисы не пишем в статистику запросов)
         acl_wait_ev = None
@@ -1415,7 +1447,8 @@ class ProDnsServer:
                 and self.cp is not None
                 and self.args.acl_sync_timeout > 0
             ):
-                routing = self.healthy_by_pool
+                routing, policy = self.healthy_by_pool, self.policy
+                wait_started = time.monotonic()
                 self.counters["acl_sync_waits"] += 1
                 try:
                     await asyncio.wait_for(acl_wait_ev.wait(), timeout=self.args.acl_sync_timeout)
@@ -1423,14 +1456,25 @@ class ProDnsServer:
                         await asyncio.sleep(self.args.acl_sync_grace)
                 except asyncio.TimeoutError:
                     self.counters["acl_sync_timeouts"] += 1
-                # Пока ждали ACL, health_cycle или SIGHUP могли заменить таблицу
-                # маршрутов. Не выдаём старое зеркало ещё на один TTL.
-                if self.policy_map.mirrors and routing is not self.healthy_by_pool:
-                    action, detail, _ = self._route_proxy(q, ident, time.monotonic())
+                waited = (time.monotonic() - wait_started) * 1000
+                self.acl_wait_ms += waited
+                self.acl_max_ms = max(self.acl_max_ms, waited)
+                # Both direct and mirrored routes can disappear during the wait or grace period.
+                if routing is not self.healthy_by_pool or policy is not self.policy:
+                    self.counters["acl_route_rechecks"] += 1
+                    original = detail
+                    action, detail = self._after_acl(q, ident, policy)
+                    if action != D_SYNTH_A or detail != original:
+                        self.counters["acl_answer_changes"] += 1
         self.counters[action] += 1
+        if action == D_REFUSED:
+            return dnscommon.build_refused(wire, q=q)
         if action == D_SERVFAIL:
+            self.servfail_reasons[detail] += 1
             return dnscommon.build_servfail(wire, q=q)
         if action == D_SYNTH_A:
+            if detail in self.probe_stats:
+                self.probe_stats[detail]["answers"] += 1
             return dnscommon.build_response(
                 wire, [dnscommon.a_record(q.qname, detail, self.args.answer_ttl)], q=q
             )
@@ -1658,9 +1702,19 @@ class ProDnsServer:
 
     def metrics(self) -> dict:
         now = now_ts()
+        mono = time.monotonic()
+        def age(stamp):
+            return round(max(0, mono - stamp), 2) if stamp is not None else None
+
+        candidates = {}
+        for pool in self.policy_map.pools:
+            tiers = poolrouting.iter_pool_candidate_tiers(
+                pool, self.policy_map.pools, self.healthy_by_pool, self.last_resort_ips)
+            candidates[pool] = [self.entry_ip(ip) for ip in tiers[0][1]] if tiers else []
         active = sum(1 for ts in self.recent_idents.values() if now - ts <= RECENT_WINDOW)
         return OrderedDict([
             ("tier", self.tier),
+            ("started_at", self.started_at),
             ("uptime_s", int(now - self.started_at)),
             ("qps_1m", self.qps.qps(now)),
             ("queries_total", self.counters["queries"]),
@@ -1675,12 +1729,33 @@ class ProDnsServer:
             ("enforce_max_clients", self.policy_map.enforce_max_clients),
             ("over_quota", self.counters["over_quota"]),
             ("upstream_errors", self.counters["upstream_errors"]),
+            ("servfail_reasons", dict(self.servfail_reasons)),
+            ("acl", {
+                "waits": self.counters["acl_sync_waits"],
+                "timeouts": self.counters["acl_sync_timeouts"],
+                "rechecks": self.counters["acl_route_rechecks"],
+                "answer_changes": self.counters["acl_answer_changes"],
+                "wait_ms_total": round(self.acl_wait_ms, 2),
+                "wait_ms_max": round(self.acl_max_ms, 2),
+                "last_post_ok_age_s": age(self.last_activity_ok),
+            }),
+            ("health", {
+                "cycles": self.counters["health_cycles"],
+                "errors": self.counters["health_errors"],
+                "age_s": age(self.last_health_end),
+                "duration_ms": self.health_duration_ms,
+                "nginx_reloads": self.counters["nginx_reloads"],
+                "nginx_reload_errors": self.counters["nginx_reload_errors"],
+                "probes": {ip: dict(stat) for ip, stat in self.probe_stats.items()},
+                "candidates": candidates,
+            }),
             ("active_tokens_5m", active),
             ("cache", self.cache.stats() if self.cache is not None else None),
             ("quota_active_by_node", self.quota_tracker.active_by_node()),
             ("policy", OrderedDict([
                 ("version", self.policy.version),
                 ("source", self.policy.source),
+                ("last_ok_age_s", age(self.last_policy_ok)),
                 ("generated_at", self.policy.generated_at),
                 ("tokens", len(self.policy.tokens)),
                 ("ips", len(self.policy.ips)),
@@ -1714,6 +1789,7 @@ class ProDnsServer:
                     await self.switches.flush(periodic=True)
                 await self.health_cycle()
             except Exception as exc:
+                self.counters["health_errors"] += 1
                 log("health cycle error: %s" % exc)
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=args.health_interval)
@@ -1758,6 +1834,7 @@ class ProDnsServer:
     async def health_cycle(self):
         args = self.args
         workers = self.workers()
+        started = time.monotonic()
         now = now_ts()
         policy_map = self.policy_map
         params_by_ip = {str(w["ip"]): self._worker_probe_params(w) for w in workers}
@@ -1770,7 +1847,7 @@ class ProDnsServer:
                 healthcheck.probe_tls_sni(ip, args.worker_tls_port, self.probe_sni, timeout, fallback_sni=None),
                 healthcheck.probe_http_healthz(ip, args.worker_http_port, self.pro_domain, timeout),
             )
-            return ip, (tls_ok and http_ok), max(tls_ms, http_ms), (tls_err or http_err)
+            return (tls_ok, tls_ms, tls_err), (http_ok, http_ms, http_err)
 
         if workers:
             results = await asyncio.gather(*(probe(w) for w in workers), return_exceptions=True)
@@ -1780,16 +1857,35 @@ class ProDnsServer:
                 ip = str(w["ip"])
                 name = str(w.get("name") or ip)
                 _t, fail_thr, rise_thr = params_by_ip[ip]
+                entry = self.entry_ip(ip)
+                stat = self.probe_stats.setdefault(entry, {
+                    "exit": ip, "answers": 0, "http_errors": 0, "tls_errors": 0,
+                    "down": 0, "up": 0, "last_ok": None,
+                })
+                before = self.health.is_healthy(ip)
                 if isinstance(res, Exception):
-                    self.health.update(ip, name, False, 0.0, "probe_error: %s" % res, now,
-                                       fail_threshold=fail_thr, rise_threshold=rise_thr)
+                    ok, ms, err = False, 0.0, "probe_error: %s" % res
+                    stat.update(tls_ok=None, http_ok=None, tls_ms=None, http_ms=None)
+                    self.counters["health_errors"] += 1
                 else:
-                    _ip, ok, ms, err = res
-                    self.health.update(ip, name, ok, ms, err, now,
-                                       fail_threshold=fail_thr, rise_threshold=rise_thr)
-                    if ok and policy_map.mirrors:
+                    (tls_ok, tls_ms, tls_err), (http_ok, http_ms, http_err) = res
+                    ok, ms, err = tls_ok and http_ok, max(tls_ms, http_ms), tls_err or http_err
+                    stat.update(tls_ok=tls_ok, http_ok=http_ok,
+                                tls_ms=round(tls_ms, 2), http_ms=round(http_ms, 2))
+                    stat["tls_errors"] += int(not tls_ok)
+                    stat["http_errors"] += int(not http_ok)
+                after = self.health.update(ip, name, ok, ms, err, now,
+                                           fail_threshold=fail_thr, rise_threshold=rise_thr)
+                if after != before:
+                    stat["up" if after else "down"] += 1
+                if ok:
+                    stat["last_ok"] = int(now_ts())
+                    if policy_map.mirrors:
                         self.health.states[ip]["verified"] = True
         self.recompute_routing()
+        self.last_health_end = time.monotonic()
+        self.health_duration_ms = round((self.last_health_end - started) * 1000, 2)
+        self.counters["health_cycles"] += 1
         self.limiter.prune()
         keep_nodes = set(self.all_worker_ips)
         if self.policy_map.primary:
@@ -1902,6 +1998,7 @@ class ProDnsServer:
 
         if reload_nginx and not getattr(self.args, "no_nginx_reload", False):
             if not self._reload_nginx():
+                self.counters["nginx_reload_errors"] += 1
                 if stream_changed:
                     if prev_stream is not None:
                         healthcheck.atomic_write_text(stream_path, prev_stream)
@@ -1913,6 +2010,7 @@ class ProDnsServer:
                     else:
                         http_path.unlink(missing_ok=True)
                 return False
+            self.counters["nginx_reloads"] += 1
         log("nginx worker configs updated (fail_open=%s)" % self.fail_open)
         return True
 
@@ -1967,6 +2065,7 @@ class ProDnsServer:
                 applied = False
                 try:
                     pol = Policy.from_dict(data, source="cp", default_qps=args.default_qps)
+                    self.last_policy_ok = time.monotonic()
                     if pol.version != self.policy.version or self.policy.source != "cp":
                         self.apply_policy(pol)
                         applied = True
@@ -1977,6 +2076,7 @@ class ProDnsServer:
                 await asyncio.sleep(0.2 if applied else 1.0)
                 continue
             if status == 304:
+                self.last_policy_ok = time.monotonic()
                 backoff = 1.0
                 last_err = None
                 continue
@@ -2039,6 +2139,7 @@ class ProDnsServer:
             log("activity post error: %s: %s" % (type(exc).__name__, exc))
         if status == 200:
             self.counters["activity_posts"] += 1
+            self.last_activity_ok = time.monotonic()
             self.tracker.mark_acl_flushed(payload)
             return True
         self.counters["activity_post_errors"] += 1

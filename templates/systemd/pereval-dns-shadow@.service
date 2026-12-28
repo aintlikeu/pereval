@@ -1,0 +1,36 @@
+[Unit]
+Description=Pereval read-only DNS comparison for 72 hours from epoch %i
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=300
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=pereval-dns-shadow
+StateDirectoryMode=0700
+LoadCredential=policy.json:/usr/local/lib/pereval/shadow-policy.json
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/pereval/dns_shadow.py --start %i --policy-map %d/policy.json --state-dir /var/lib/pereval-dns-shadow
+Restart=on-failure
+RestartSec=10
+RuntimeMaxSec=73h
+TimeoutStopSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+Nice=10
+CPUQuota=15%
+MemoryMax=96M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

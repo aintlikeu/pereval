@@ -307,6 +307,89 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(srv.metrics()["policy"]["version"], 8)
 
 
+class AclFailoverTests(unittest.IsolatedAsyncioTestCase):
+    async def begin_query(self, timeout=1, bound=False):
+        _quiet()
+        srv = make_server(tu.tmpdir(), ["--acl-sync-grace", "0", "--acl-sync-timeout", str(timeout)])
+        srv.cp = object()
+        srv.tracker.attach_loop()
+        ident = (srv.identify_ip("198.51.100.7") if bound else srv.identify_token(TOK_PROXY, "198.51.100.12"))
+        first = srv.pick_worker(ident.user["user_id"], "ai", preview=True)
+        task = asyncio.create_task(srv.resolve(tu.make_query("claude.ai"), ident, "udp" if bound else "dot"))
+        await asyncio.wait_for(srv.tracker.acl_event.wait(), 1)
+        return srv, first, task
+
+    async def test_direct_worker_lost_on_ack_and_timeout(self):
+        for timeout, bound in ((1, False), (.05, True)):
+            srv, first, task = await self.begin_query(timeout, bound)
+            srv.health.update(first, "old", False, 0, "offline", 1, fail_threshold=1)
+            srv.recompute_routing()
+            payload = srv.tracker.build_payload("test", {})
+            if not bound:
+                srv.tracker.mark_acl_flushed(payload)
+            packet = await task
+            result = tu.a_answers(packet)
+            self.assertEqual(len(result), 1)
+            self.assertNotIn(first, result)
+            self.assertIn(result[0], srv.healthy_by_pool["ai"])
+            acl = srv.metrics()["acl"]
+            self.assertEqual((acl["waits"], acl["timeouts"], acl["rechecks"], acl["answer_changes"]),
+                             (1, int(bound), 1, 1))
+            self.assertEqual(srv.counters["queries"], 1)
+            self.assertEqual(len(payload["acl"]), 1)
+            self.assertFalse(srv.tracker.pending_acl)
+            self.assertFalse(srv.tracker.activity)
+
+    async def test_all_lost_during_wait(self):
+        srv, _, task = await self.begin_query()
+        for ip in srv.all_worker_ips:
+            srv.health.update(ip, "old", False, 0, "offline", 1, fail_threshold=1)
+        srv.recompute_routing()
+        srv.tracker.mark_acl_flushed(srv.tracker.build_payload("test", {}))
+        self.assertEqual(tu.parse_header(await task)["rcode"], dnscommon.RCODE_SERVFAIL)
+        self.assertEqual(srv.metrics()["servfail_reasons"]["noworker"], 1)
+        self.assertEqual(srv.metrics()["health"]["candidates"]["ai"], [])
+        self.assertEqual(srv.counters["synth_a"], 0)
+
+    async def test_access_revoked_or_downgraded_while_waiting(self):
+        for mode in ("revoked", "plain", "deny", "transferred"):
+            srv, _, task = await self.begin_query()
+            policy = pro_dns.Policy.from_dict(POLICY)
+            if mode == "revoked":
+                del policy.tokens[TOK_PROXY]
+            elif mode == "transferred":
+                policy.tokens[TOK_PROXY]["user_id"] = "different"
+            else:
+                policy.tokens[TOK_PROXY]["mode"] = mode
+            srv.apply_policy(policy, persist=False)
+            with patch.object(srv.upstream, "query", return_value=dnscommon.build_servfail(
+                    tu.make_query("claude.ai"))) as forward:
+                srv.tracker.mark_acl_flushed(srv.tracker.build_payload("test", {}))
+                packet = await task
+                self.assertEqual(forward.call_count, int(mode == "plain"))
+            self.assertEqual(tu.a_answers(packet), [])
+            expected = dnscommon.RCODE_SERVFAIL if mode == "plain" else dnscommon.RCODE_REFUSED
+            self.assertEqual(tu.parse_header(packet)["rcode"], expected)
+            self.assertEqual(srv.metrics()["servfail_reasons"]["upstream_response"], int(mode == "plain"))
+
+    async def test_split_probe_metrics_and_cycle_counts(self):
+        srv = make_server(tu.tmpdir())
+        self.assertIsNone(srv.metrics()["health"]["age_s"])
+        with patch("healthcheck.probe_http_healthz", return_value=(False, 7, "timeout")), \
+                patch("healthcheck.probe_tls_sni", return_value=(True, 5, None)):
+            await srv.health_cycle()
+            prev = srv.metrics()["health"]
+            await srv.health_cycle()
+        self.assertEqual(prev["probes"][W1]["http_errors"], 1)
+        current = srv.metrics()["health"]
+        row = current["probes"][W1]
+        self.assertEqual((row["http_ok"], row["tls_ok"], row["http_errors"], row["down"]),
+                         (False, True, 2, 1))
+        self.assertEqual(current["cycles"], 2)
+        self.assertEqual(current["candidates"]["ai"], [])
+        self.assertNotIn("probes", srv.cp_health())
+
+
 class ResolveWithUpstreamTests(unittest.TestCase):
     def setUp(self):
         _quiet()
