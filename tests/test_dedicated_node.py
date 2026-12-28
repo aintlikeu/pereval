@@ -180,3 +180,96 @@ class DedicatedNode(unittest.TestCase):
         self.file.write_text(json.dumps(self.data))
         server.reload()
         self.assertEqual(server.decide(q, active)[0], pro_dns.D_REFUSED)
+
+    def test_same_revision_reinstall_revalidates_dynamic_clients(self):
+        import time
+        ack = self.root / "dns.json"
+        now = int(time.time())
+        data = dict(self.data, profiles=[dict(id="router", token_hash="a"*64)])
+        ack.write_text(json.dumps(dict(version=data["version"], clients=[
+            ["a"*64, "192.0.2.3", now],
+            ["a"*64, "192.0.2.4", now-7200],
+            ["b"*64, "192.0.2.5", now],
+        ])))
+        with patch.object(sync, "ACK", ack), patch.object(sync, "command"):
+            def install(snapshot):
+                sync.install(self.root, snapshot, self.template, lambda v: None)
+                return (self.root / "current/nginx.conf").read_text()
+            install(data)
+            config = install(data)
+            self.assertEqual(config.count("192.0.2.3 1;"), 2)
+            self.assertNotIn("192.0.2.4 1;", config)
+            self.assertNotIn("192.0.2.5 1;", config)
+            self.assertEqual(json.loads((self.root / "current/snapshot.json").read_text())["ips"], data["ips"])
+            for edit in (dict(mode="plain"), dict(profiles=[]), dict(version="b"*64)):
+                self.assertNotIn("192.0.2.3 1;", install(dict(data, **edit)))
+
+    def test_acl_tracks_directory_and_retries_failed_reload_before_ack(self):
+        import time
+        ack = self.root / "dns.json"
+        clients = self.root / "clients.json"
+        config = self.root / "current/nginx.conf"
+        data = dict(self.data, profiles=[dict(id="router", token_hash="a"*64)])
+        applied = dict(version=data["version"], clients=[["a"*64, "192.0.2.3", int(time.time())]])
+        reloads = []
+        def command(*args):
+            if args[:2] == ("systemctl", "reload"):
+                reloads.append(args)
+                if len(reloads) == 2:
+                    raise RuntimeError("reload failed")
+
+        async def run():
+            lock = asyncio.Lock()
+            sync.install(self.root, data, self.template, lambda v: None)
+            ack.write_text(json.dumps(applied))
+            steps = []
+            async def tick(seconds):
+                if seconds == .2:
+                    steps.append(None)
+                    if len(steps) == 2:
+                        self.assertEqual(json.loads(clients.read_text())["ips"], ["192.0.2.3"])
+                        # Snapshot installation races a missing DNS ACK. DNS then republishes
+                        # the same client set; the old clients.json must not skip the new file.
+                        ack.unlink()
+                        sync.install(self.root, data, self.template, lambda v: None)
+                        ack.write_text(json.dumps(applied))
+                        self.assertNotIn("192.0.2.3 1;", config.read_text())
+                    if len(steps) == 3:
+                        self.assertEqual(len(reloads), 2)
+                        self.assertFalse(clients.exists())
+                    if len(steps) == 4:
+                        self.assertEqual(len(reloads), 3)
+                        self.assertTrue(clients.exists())
+                    if len(steps) == 5:
+                        raise asyncio.CancelledError
+            with patch.object(asyncio, "sleep", tick), self.assertRaises(asyncio.CancelledError):
+                await sync.update_clients(lock, self.template)
+            self.assertEqual(len(reloads), 3)
+            self.assertEqual(config.read_text().count("192.0.2.3 1;"), 2)
+            self.assertEqual(json.loads(clients.read_text())["ips"], ["192.0.2.3"])
+        with patch.object(sync, "ROOT", self.root.resolve()), patch.object(sync, "ACK", ack), \
+                patch.object(sync, "command", side_effect=command):
+            asyncio.run(run())
+
+    @patch.dict(os.environ, DEDICATED_INSTANCE="one", PRO_DNS_IP="192.0.2.1",
+                CP_ORIGIN="https://cp.example.org", NODE_SECRET="test")
+    def test_transient_poll_and_report_failures_keep_applied_version(self):
+        from unittest.mock import AsyncMock
+        ack = self.root / "dns.json"
+        ack.write_text(json.dumps(dict(version=self.data["version"])))
+        async def background(*args):
+            await asyncio.Event().wait()
+        poll = AsyncMock(side_effect=[(200, self.data), asyncio.TimeoutError(), (502, None),
+                                     (304, None), asyncio.CancelledError()])
+        report = AsyncMock(side_effect=[asyncio.TimeoutError(), (200, None)])
+        with patch.object(sync, "ROOT", self.root), patch.object(sync, "ACK", ack), \
+                patch.object(sync, "__file__", str(ROOT / "templates/nginx/dummy.py")), \
+                patch.object(sync, "install") as install, patch.object(sync, "command"), \
+                patch.object(sync, "update_clients", background), patch.object(sync, "run_probe_loop", background), \
+                patch.object(pro_dns.ControlPlane, "get_json", poll), patch.object(pro_dns.ControlPlane, "post_json", report), \
+                patch.object(asyncio, "sleep", AsyncMock()), self.assertRaises(asyncio.CancelledError):
+            asyncio.run(sync.run())
+        install.assert_called_once()
+        self.assertEqual(report.await_count, 2)
+        self.assertEqual([c.args[0].split("version=")[1] for c in poll.await_args_list],
+                         [""] + [self.data["version"]]*4)

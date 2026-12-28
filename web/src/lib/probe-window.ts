@@ -3,7 +3,7 @@ import { sql } from "@/lib/db/client";
 import { notify, waitForVersionChange } from "@/lib/bus";
 import { getSetting } from "@/lib/settings";
 
-const supportsDedicatedWatch = (version: string | null) => version === "dedicated-7" || version === "dedicated-8";
+const supportsDedicatedWatch = (version: string | null) => version === "dedicated-7" || version === "dedicated-8" || version === "dedicated-9";
 const channel = "pereval_probe";
 const key = (nodeId: string) => "blockwatch:probe:" + nodeId;
 const lifetime = 60_000;
@@ -82,7 +82,7 @@ export async function withProbeWindow<T>(nodeId: string, measure: (deadline: num
   if (dedicatedIp) {
     const row = await dedicatedBinding(nodeId, dedicatedIp);
     if (!row) return { error: "Нет готового Dedicated с действующей подпиской и подтверждённой конфигурацией" };
-    if (!supportsDedicatedWatch(row.software_version)) return { error: "Для HTTPS в blockwatch требуется dedicated-7 или dedicated-8" };
+    if (!supportsDedicatedWatch(row.software_version)) return { error: "Для HTTPS в blockwatch требуется dedicated-7, dedicated-8 или dedicated-9" };
     dedicated = { ip: dedicatedIp, instance: row.id };
   }
   const id = randomUUID();

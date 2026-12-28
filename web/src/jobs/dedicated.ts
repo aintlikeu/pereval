@@ -15,7 +15,7 @@ import { env, isMock } from "@/lib/env";
 import { enqueueAdminMail, enqueueMail } from "@/lib/mail";
 import { getSetting, setSetting } from "@/lib/settings";
 import { generateSecret, hashSecret } from "@/lib/crypto";
-import { starterCost, dataCenters, forecast, hostname, NetGrid, type VPS } from "@/lib/netgrid";
+import { starterCost, dataCenters, forecast, hostname, NetGrid, NetGridError, type VPS } from "@/lib/netgrid";
 import { seal, unseal } from "@/lib/dedicated-access";
 import { ChallengeTimeout, Cloudflare, serverHost } from "@/lib/cloudflare";
 import { issueCertificate } from "./dedicated-cert";
@@ -216,8 +216,8 @@ async function dispatchOnce(job: Operation, request: () => Promise<void>, messag
   if (!reserved) throw new Review(message);
   try {
     await request();
-  } catch {
-    throw new Review(message);
+  } catch (error) {
+    throw new Review(error instanceof NetGridError ? error.message + ". " + message : message);
   }
 }
 

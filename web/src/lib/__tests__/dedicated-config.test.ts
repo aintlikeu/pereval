@@ -68,11 +68,21 @@ it.skipIf(!process.env.DEDICATED_TEST_DATABASE_URL)("isolates tenants and reject
       await tx`insert into domain_blocklist_imports(id,source_id,base_version,published_version,author,digest,mode,report)
         values ('a','rkn',0,1,'a','a','replace','{}'),('b','mininform',0,1,'a','b','replace','{}')`;
       await tx`insert into domain_blocklist_entries values ('a','direct.one.example.org'),('b','private.two.example.org')`;
+      await tx`insert into dedicated_custom_domains (service_id,domain) values
+        ('one','api.team.example.co.uk'),('one','allowed.example.co.uk'),('one','exact.test')`;
+      await tx`insert into domain_blocklist_entries values
+        ('a','team.example.co.uk'),('a','deep.child.allowed.example.co.uk'),('b','sibling.example.co.uk'),
+        ('b','exact.test')`;
       const snapshot = await dedicatedSnapshot(node);
       expect(snapshot.allowed).toContain("one.example.org");
       expect(snapshot.allowed).not.toContain("two.example.org");
       expect(snapshot.excluded).toContain("direct.one.example.org");
       expect(snapshot.excluded).not.toContain("private.two.example.org");
+      expect(snapshot.allowed).not.toContain("api.team.example.co.uk");
+      expect(snapshot.allowed).not.toContain("exact.test");
+      expect(snapshot.allowed).toContain("allowed.example.co.uk");
+      expect(snapshot.excluded).toContain("deep.child.allowed.example.co.uk");
+      expect(snapshot.excluded).not.toContain("sibling.example.co.uk");
       expect(snapshot.version).toEqual(await dedicatedVersion(node));
       await expect(dedicatedSnapshot({...node,tenantUserId:"two"})).rejects.toMatchObject({status:403});
       const report = {version:snapshot.version,software:"test",instance:"one",state:"applied" as const};

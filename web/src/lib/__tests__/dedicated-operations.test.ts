@@ -90,12 +90,25 @@ async function fixture(test: (tx: postgres.TransactionSql) => Promise<void>) {
   }
 }
 
-it("rejects a negative NetGrid reboot receipt even with HTTP 200", async () => {
+it("sends a bodyless reboot, requires confirmation and only exposes safe diagnostics", async () => {
   const before = { ...env() };
   try {
     Object.assign(env(), { NETGRID_CONTRACT_VERIFIED: "1", NETGRID_API_KEY: "fake" });
-    const provider = new NetGrid(vi.fn().mockResolvedValue(Response.json({ ok: false })));
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: true, action: "reboot" }))
+      .mockResolvedValueOnce(Response.json({ ok: false }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ detail: "private" }, { status: 422 }))
+      .mockRejectedValueOnce(new DOMException("private", "TimeoutError"));
+    const provider = new NetGrid(request);
+    await provider.reboot("111");
+    expect(request.mock.calls[0]![1].body).toBeUndefined();
+    expect(request.mock.calls[0]![1].headers).not.toHaveProperty("Content-Type");
     await expect(provider.reboot("111")).rejects.toThrow("не подтвердил");
+    await expect(provider.reboot("111")).rejects.toThrow("не подтвердил");
+    await expect(provider.reboot("111")).rejects.toThrow(/^NetGrid HTTP 422$/);
+    await expect(provider.reboot("111")).rejects.toThrow(/^Таймаут NetGrid/);
+    expect(request).toHaveBeenCalledTimes(5);
   } finally {
     Object.assign(env(), before);
   }

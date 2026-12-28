@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from pro_node_agent import AgentControlPlane, DOMAIN_RE, run_probe_loop
 
 API = "/api/internal/v1/node/config"
-SOFTWARE = "dedicated-8"
+SOFTWARE = "dedicated-9"
 WATCH_SOCKET = Path("/run/pereval-dedicated-watch.sock")
 ROOT = Path("/var/lib/pereval-dedicated")
 ACK = Path("/run/pereval-dedicated/dns.json")
@@ -108,6 +108,7 @@ def command(*args):
 
 
 def activate(version, restart_dns=False):
+    ACK.with_name("clients.json").unlink(missing_ok=True)
     ACK.unlink(missing_ok=True)
     for unit in ("pereval-dedicated-nginx", "pereval-dedicated-dns"):
         action = "restart" if restart_dns and unit == "pereval-dedicated-dns" else "reload-or-restart"
@@ -177,7 +178,15 @@ def install(root, data, template, apply=activate):
         config = stage / "nginx.conf"
         if data.get("cert_sha"):
             stage_certificate(stage, previous, data)
-        config.write_text(render(data, template, stage))
+        # A fresh directory replaces nginx.conf even on a same-version retry.
+        # Revalidate live clients, but never turn them into static DNS bindings.
+        ips = []
+        if previous:
+            try:
+                ips = active_ips(data, json.loads(ACK.read_text()), time.time())
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # DNS republishes its live set on activation.
+        config.write_text(render(dict(data, ips=data["ips"] + ips), template, stage))
         snapshot = stage / "snapshot.json"
         snapshot.write_text(json.dumps(data))
         # The sync process runs as root with UMask=0027; DNS runs as pereval-dns.
@@ -219,34 +228,39 @@ def active_ips(data, ack, now):
 
 async def update_clients(lock, template):
     previous = None
+    reload_pending = False
     while True:
         await asyncio.sleep(.2)
         if not (ROOT / "committed").is_dir():
             continue
         try:
             async with lock:
-                path = ROOT / "current"
+                path = (ROOT / "current").resolve()
                 data = json.loads((path / "snapshot.json").read_text())
                 ack = json.loads(ACK.read_text())
                 ips = active_ips(data, ack, time.time())
                 state = {"version": data["version"], "ips": ips}
-                if state == previous and ACK.with_name("clients.json").exists():
+                if (path, state) == previous and not reload_pending and ACK.with_name("clients.json").exists():
                     continue
                 config = path / "nginx.conf"
-                rendered = render(dict(data, ips=data["ips"] + ips), template, path.resolve())
+                rendered = render(dict(data, ips=data["ips"] + ips), template, path)
                 if config.read_text() != rendered:
                     candidate = path / "clients.conf"
                     candidate.write_text(rendered)
                     await asyncio.to_thread(command, "nginx", "-t", "-c", str(candidate))
+                    ACK.with_name("clients.json").unlink(missing_ok=True)
                     candidate.replace(config)
+                    reload_pending = True
+                if reload_pending:
                     await asyncio.to_thread(command, "systemctl", "reload", "pereval-dedicated-nginx")
                     await asyncio.sleep(.1)
+                    reload_pending = False
                 # The DNS service owns its runtime directory. Never follow a link on write.
                 with tempfile.NamedTemporaryFile(dir=ACK.parent, mode="w", delete=False) as tmp:
                     json.dump(state, tmp)
                     os.fchmod(tmp.fileno(), 0o644)
                 os.replace(tmp.name, ACK.with_name("clients.json"))
-                previous = state
+                previous = (path, state)
         except Exception as exc:
             print("Dedicated ACL:", type(exc).__name__, flush=True)
             await asyncio.sleep(1)
@@ -344,16 +358,20 @@ async def run():
     gate = WatchGate(origin)
     probe_cp = AgentControlPlane(origin, os.environ["NODE_SECRET"], 10)
     probe_task = asyncio.create_task(run_probe_loop(probe_cp, asyncio.Event(), gate.change, 10))
-    last_report = 0
+    last_report = None
     while True:
+        phase = "health"
+        started = time.monotonic()
         try:
             if probe_task.done():
                 await probe_task
             if acl_task.done():
                 await acl_task
+            phase = "poll"
             status, data = await cp.get_json(API + "?wait=25&version=" + known, timeout=40)
+            phase = "apply"
             if status == 304 and known:
-                if time.monotonic() - last_report < 60:
+                if last_report is not None and time.monotonic() - last_report < 60:
                     continue
                 for unit in ("pereval-dedicated-nginx", "pereval-dedicated-dns"):
                     await asyncio.to_thread(command, "systemctl", "is-active", "--quiet", unit)
@@ -372,6 +390,9 @@ async def run():
                     (ROOT / "committed").unlink(missing_ok=True)
                     gate.close()
                     await asyncio.to_thread(command, "systemctl", "stop", "pereval-dedicated-nginx", "pereval-dedicated-dns")
+                else:
+                    phase = "poll"
+                print("Dedicated config HTTP", status, flush=True)
                 raise RuntimeError("configuration unavailable")
             ack = json.loads(ACK.read_text())
             if ack.get("version") != known:
@@ -380,13 +401,21 @@ async def run():
                           software=SOFTWARE, state="applied")
             if ack.get("cert_sha"):
                 report["cert_sha"] = ack["cert_sha"]
+            phase = "report"
+            started = time.monotonic()
             status, _ = await cp.post_json(API, report)
             if status != 200:
+                if status in (401, 403, 409):
+                    phase = "rejected"
+                print("Dedicated report HTTP", status, flush=True)
                 raise RuntimeError("report rejected")
             last_report = time.monotonic()
         except Exception as exc:
-            print("Dedicated sync failed:", type(exc).__name__, flush=True)
-            known = ""
+            print("Dedicated sync failed:", type(exc).__name__, phase,
+                  "%.1fs" % (time.monotonic() - started), flush=True)
+            # A failed HTTP exchange does not invalidate the applied snapshot.
+            if phase not in ("poll", "report"):
+                known = ""
             await asyncio.sleep(5)
 
 

@@ -1,0 +1,1 @@
+CREATE INDEX "blocklist_suffix_idx" ON "domain_blocklist_entries" USING btree ((split_part("domain", '.', -2) || '.' || split_part("domain", '.', -1)));

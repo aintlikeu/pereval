@@ -1,4 +1,5 @@
 import type { DiagnosticReport } from "../diagnostic-report";
+import { sql } from "drizzle-orm";
 import {
   boolean,
   index,
@@ -415,7 +416,10 @@ export const domainBlocklistImports = pgTable("domain_blocklist_imports", {
 export const domainBlocklistEntries = pgTable("domain_blocklist_entries", {
   importId: text("import_id").notNull().references(() => domainBlocklistImports.id, { onDelete: "cascade" }),
   domain: text("domain").notNull(),
-}, t => [primaryKey({ columns: [t.importId, t.domain] })]);
+}, t => [
+  primaryKey({ columns: [t.importId, t.domain] }),
+  index("blocklist_suffix_idx").on(sql`(split_part(${t.domain}, '.', -2) || '.' || split_part(${t.domain}, '.', -1))`),
+]);
 
 export const diagnosticReports = pgTable("diagnostic_reports", {
   id: text("id").primaryKey(),

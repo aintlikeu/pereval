@@ -6,6 +6,9 @@ import locations from "@/generated/dedicated-locations.json";
 export const dataCenters: Record<string, number> = locations;
 export const starterCost = 298; // EUR cents per month. Inventory price differs from actual charges.
 const osItem = "ubuntu-24.04";
+// Only these local diagnostics may be copied into an operation's last_error.
+// Provider payloads and arbitrary fetch errors can contain credentials.
+export class NetGridError extends Error {}
 const id = z.union([z.number().int().positive(), z.string().regex(/^[a-zA-Z0-9_-]+$/)]).transform(String);
 const cents = z.coerce
   .number()
@@ -89,13 +92,13 @@ export class NetGrid {
       method,
       redirect: "error",
       signal: AbortSignal.timeout(method === "POST" && path === "/vps" ? 30000 : 20000),
-      headers: { Authorization: "Bearer " + e.NETGRID_API_KEY, "Content-Type": "application/json" },
+      headers: { Authorization: "Bearer " + e.NETGRID_API_KEY, ...(body && { "Content-Type": "application/json" }) },
       body: body && JSON.stringify(body),
     });
-    if (!response.ok) throw Error("NetGrid HTTP " + response.status);
+    if (!response.ok) throw new NetGridError("NetGrid HTTP " + response.status);
     if (response.status === 204) return null;
     const payload = await response.json();
-    if (payload?.success === false || payload?.next_page || payload?.meta?.last_page > 1) throw Error("Неполный ответ NetGrid");
+    if (payload?.success === false || payload?.next_page || payload?.meta?.last_page > 1) throw new NetGridError("Неполный ответ NetGrid");
     return payload?.data ?? payload;
   }
   async balance() {
@@ -179,8 +182,15 @@ export class NetGrid {
     z.object({ ok: z.literal(true) }).parse(result);
   }
   async reboot(value: string) {
-    const result = await this.api("/vps/" + id.parse(value) + "/power/reboot", "POST");
-    if (result?.ok === false || result === false) throw Error("NetGrid не подтвердил перезагрузку");
+    const path = "/vps/" + id.parse(value) + "/power/reboot";
+    const result = await this.api(path, "POST").catch((err: unknown) => {
+      if (err instanceof NetGridError) throw err;
+      if (err instanceof SyntaxError) throw new NetGridError("NetGrid вернул некорректный JSON");
+      if (err instanceof Error && err.name === "TimeoutError") throw new NetGridError("Таймаут NetGrid (20 с)");
+      throw new NetGridError("Ошибка запроса к NetGrid");
+    });
+    if (result?.ok !== true || (result.action !== undefined && result.action !== "reboot"))
+      throw new NetGridError("NetGrid не подтвердил перезагрузку");
   }
 }
 

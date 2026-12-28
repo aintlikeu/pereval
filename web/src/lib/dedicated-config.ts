@@ -71,9 +71,16 @@ export async function dedicatedSnapshot(node: Node) {
     const base = buildDomains(row.disabled_categories,names,exclusions.map(r => r.domain),[]);
     // Only send relevant restrictions, including forbidden children of allowed domains.
     const suffixes = [...new Set(base.allowed.flatMap(parents))];
-    const restricted = await tx`with active as (select e.domain from domain_blocklist_sources s
-      join domain_blocklist_imports i on i.source_id=s.id and i.published_version=s.version
-      join domain_blocklist_entries e on e.import_id=i.id
+    // Both names in a parent/child match share at least the last two labels.
+    // Use blocklist_suffix_idx before expanding parents, even on a fleet-wide refresh.
+    // This is only a prefilter: sibling names (including under co.uk) must not match.
+    const endings = [...new Set(base.allowed.map(name => name.split(".").slice(-2).join(".")))];
+    const restricted = await tx`with active as materialized (
+      select e.domain from unnest(${endings}::text[]) as target(ending)
+      join domain_blocklist_entries e on
+        (split_part(e.domain, '.', -2) || '.' || split_part(e.domain, '.', -1)) = target.ending
+      join domain_blocklist_imports i on i.id=e.import_id
+      join domain_blocklist_sources s on s.id=i.source_id and s.version=i.published_version
     )
     select distinct domain from active where domain=any(${suffixes}::text[])
     union

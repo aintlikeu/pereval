@@ -39,8 +39,8 @@ async function verifyEndpoint(id: string, slug: string, ip: string) {
 // Only counts and software versions go to public Actions logs.
 export async function maintainDedicated(apply: boolean, targetHash?: string) {
   const initial = await inventory(targetHash);
-  const version = "dedicated-8";
-  console.log("Dedicated: total=%d healthy=%d legacy=%d v8=%d busy=%d pinned=%d checks=%s",
+  const version = "dedicated-9";
+  console.log("Dedicated: total=%d healthy=%d legacy=%d v9=%d busy=%d pinned=%d checks=%s",
     initial.length, initial.filter(n => n.healthy).length, initial.filter(n => n.software_version !== version).length,
     initial.filter(n => n.software_version === version).length, initial.filter(n => n.busy).length,
     initial.filter(n => n.host_fingerprint).length, dedicatedChecksEnabled());
@@ -56,7 +56,7 @@ export async function maintainDedicated(apply: boolean, targetHash?: string) {
       await verifyEndpoint(target.id, target.slug, target.ip);
       continue;
     }
-    if (!["dedicated-5", "dedicated-6", "dedicated-7"].includes(target.software_version) || target.busy) throw Error("Неподходящая версия или выполняется другая задача.");
+    if (!["dedicated-5", "dedicated-6", "dedicated-7", "dedicated-8"].includes(target.software_version) || target.busy) throw Error("Неподходящая версия или выполняется другая задача.");
     await sql()`insert into audit_log(id,action,details) values(${crypto.randomUUID()},'dedicated.upgrade',
       ${JSON.stringify({ instance: target.id, version })}::text::jsonb)`;
     await upgradeDedicated(target.ip, target.id, target.host_fingerprint, target.external);
@@ -69,12 +69,12 @@ export async function maintainDedicated(apply: boolean, targetHash?: string) {
       }
       await sleep(2000);
     }
-    if (!confirmed) throw Error("Нет подтверждения dedicated-8 от ноды. Обновление остановлено.");
+    if (!confirmed) throw Error("Нет подтверждения dedicated-9 от ноды. Обновление остановлено.");
     await verifyEndpoint(target.id, target.slug, target.ip);
-    console.log("dedicated-8 applied, h2 and DoT verified");
+    console.log("dedicated-9 applied, h2 and DoT verified");
   }
   const done = await inventory(targetHash);
   if (done.length !== initial.length || !done.every(n => n.healthy && n.software_version === version))
     throw Error("Проверьте состав и связь Dedicated.");
-  console.log("Dedicated: %d/%d dedicated-8 applied, healthy, h2 and DoT verified", done.length, initial.length);
+  console.log("Dedicated: %d/%d dedicated-9 applied, healthy, h2 and DoT verified", done.length, initial.length);
 }
