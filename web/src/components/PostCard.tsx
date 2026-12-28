@@ -9,7 +9,7 @@ export function PostCard({ post, featured = false }: { post: Post; featured?: bo
       className={`${featured ? "card-featured md:col-span-2" : "card"} group flex flex-col no-underline hover:border-accent`}
     >
       <span className="eyebrow flex items-center justify-between gap-2">
-        {post.agent} · {readingMinutes(post)} мин <ArrowUpRight aria-hidden className="size-5" />
+        {post.topic} · {readingMinutes(post)} мин <ArrowUpRight aria-hidden className="size-5" />
       </span>
       <span
         className={`mt-4 max-w-[35ch] font-semibold leading-tight tracking-tight text-ink group-hover:text-accent ${featured ? "text-2xl sm:text-3xl" : "text-xl"}`}

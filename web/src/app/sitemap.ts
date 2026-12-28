@@ -7,7 +7,7 @@ import { SITE } from "@/content/site";
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const now = new Date();
-  const page = (path: string, lastModified: Date, changeFrequency: MetadataRoute.Sitemap[number]["changeFrequency"], priority: number) => ({
+  const page = (path: string, lastModified: Date | string, changeFrequency: MetadataRoute.Sitemap[number]["changeFrequency"], priority: number) => ({
     url: `${SITE.origin}${path}`,
     lastModified,
     changeFrequency,
@@ -27,8 +27,8 @@ export default function sitemap(): MetadataRoute.Sitemap {
     ...articles.map(a => page("/docs/" + a.slug, now, "monthly", 0.8)),
     page("/setup", now, "monthly", 0.8),
     page("/check", now, "weekly", 0.8),
-    page("/blog", new Date(Math.max(...posts.map(p => Date.parse(p.updated)))), "weekly", 0.8),
-    ...posts.map(p => page("/blog/" + p.slug, new Date(p.updated), "monthly", 0.7)),
+    page("/blog", posts.reduce((latest, post) => post.updated > latest ? post.updated : latest, ""), "weekly", 0.8),
+    ...posts.map(p => page("/blog/" + p.slug, p.updated, "monthly", 0.7)),
     ...deviceEntries,
     ...serviceEntries,
     page("/stats", now, "hourly", 0.4),

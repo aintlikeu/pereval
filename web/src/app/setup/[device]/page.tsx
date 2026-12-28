@@ -9,6 +9,7 @@ import { Badge, Section } from "@/components/Section";
 import { ConnectivityCheck } from "@/components/home/ConnectivityCheck";
 import { allDeviceGuides, deviceGuideBySlug } from "@/content/pseo-devices";
 import { servicePageBySlug } from "@/content/pseo-services";
+import { posts } from "@/content/blog";
 import { SITE } from "@/content/site";
 import { pageOpenGraph } from "@/lib/metadata";
 
@@ -110,6 +111,9 @@ export default async function DeviceSetupPage({ params }: { params: Promise<{ de
           <Link href="/docs">Документация</Link>
           <Link href="/docs/diagnostics">DNS не работает</Link>
           <Link href="/docs/reset">Как отменить изменения</Link>
+          {posts.filter((post) => post.device === device).map((post) => (
+            <Link key={post.slug} href={"/blog/" + post.slug}>{post.title}</Link>
+          ))}
         </nav>
       </Section>
 

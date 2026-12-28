@@ -2,7 +2,8 @@ import type { Post } from ".";
 
 export default {
   slug: "github-copilot-static-ip",
-  agent: "GitHub Copilot",
+  related: ["cursor-static-ip", "microsoft-copilot-windows-11"],
+  topic: "GitHub Copilot",
   service: "github-copilot",
   title: "Зачем разработчику с GitHub Copilot собственный IP",
   description:

@@ -2,7 +2,8 @@ import type { Post } from ".";
 
 export default {
   slug: "gemini-cli-static-ip",
-  agent: "Gemini CLI",
+  related: ["google-ai-studio-gemini-api-oshibki", "antigravity-ne-vhodit-v-akkaunt"],
+  topic: "Gemini CLI",
   service: "gemini",
   title: "Постоянный IP для Gemini CLI и Google AI Studio",
   description: "Разбираемся, почему вход через Google, запрос с ключом Gemini API и работа через Vertex AI требуют разных проверок сети.",

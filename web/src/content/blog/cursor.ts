@@ -2,7 +2,8 @@ import type { Post } from ".";
 
 export default {
   slug: "cursor-static-ip",
-  agent: "Cursor",
+  related: ["github-copilot-static-ip", "antigravity-ne-vhodit-v-akkaunt"],
+  topic: "Cursor",
   service: "cursor",
   title: "Cursor и выделенный сервер для ежедневной разработки с ИИ",
   description:

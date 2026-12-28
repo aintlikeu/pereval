@@ -1,7 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { posts, postBySlug, readingMinutes } from "@/content/blog";
+import { dedicatedPosts, posts, postBySlug, readingMinutes } from "@/content/blog";
+import { servicePageBySlug } from "@/content/pseo-services";
 import { SITE, formatRuDate } from "@/content/site";
 import { pageOpenGraph, OG_IMAGE } from "@/lib/metadata";
 import { JsonLd } from "@/components/JsonLd";
@@ -32,6 +33,9 @@ export default async function Article({ params }: Props) {
   if (!post) notFound();
   const { title, description, published, updated, slug, sections } = post;
   const url = SITE.origin + "/blog/" + slug;
+  const service = post.service ? servicePageBySlug(post.service) : undefined;
+  if (post.service && !service) notFound();
+  const isDedicated = dedicatedPosts.includes(post);
   return (
     <div className="wrap py-12 [overflow-wrap:anywhere]">
       <article>
@@ -40,7 +44,7 @@ export default async function Article({ params }: Props) {
           <h1 className="mt-6 text-[clamp(30px,5vw,46px)] font-semibold leading-[1.12] tracking-tight">{title}</h1>
           <p className="mt-5 max-w-[64ch] text-lg text-mute">{description}</p>
           <p className="mt-4 text-sm text-mute">
-            <time dateTime={published}>{formatRuDate(published)}</time> · {readingMinutes(post)} мин чтения{" "}
+            Команда Перевала · <time dateTime={published}>{formatRuDate(published)}</time> · {readingMinutes(post)} мин чтения{" "}
             {updated !== published && (
               <>
                 {" "}
@@ -64,7 +68,7 @@ export default async function Article({ params }: Props) {
             </ol>
           </nav>
           <div className="min-w-0 max-w-[72ch] lg:col-start-1 lg:row-start-1">
-            {sections.map(([heading, body], i) => (
+            {sections.map(([heading, body, nextStep], i) => (
               <section key={heading} id={"part-" + (i + 1)} className="mb-10 scroll-mt-24">
                 <h2 className="text-2xl font-semibold leading-tight tracking-tight">{heading}</h2>
                 {body.split("\n\n").map((p, j) => (
@@ -72,9 +76,10 @@ export default async function Article({ params }: Props) {
                     {p}
                   </p>
                 ))}
+                {nextStep && <Link className="mt-4 inline-block font-medium" href={nextStep[1]}>{nextStep[0]} →</Link>}
               </section>
             ))}
-            <h2 className="text-xl font-semibold">Документация</h2>
+            <h2 className="text-xl font-semibold">Источники</h2>
             <ul className="my-4 grid gap-2">
               {post.sources.map(([label, href]) => (
                 <li key={href}>
@@ -83,32 +88,45 @@ export default async function Article({ params }: Props) {
               ))}
             </ul>
             <div className="card-featured mt-10">
-              <h2 className="text-xl font-semibold">Нужен один IP для нескольких устройств?</h2>
-              <p className="my-4 text-mute">
-                В Перевале Dedicated вы выбираете страну сервера и подключаете устройства через персональные профили.
-              </p>
-              <div className="flex flex-wrap items-center gap-4">
-                <DedicatedLink source={"blog/" + slug}>Посмотреть Dedicated</DedicatedLink>
-                <Link href={"/services/" + post.service}>Настройка Smart DNS</Link>
+              <h2 className="text-xl font-semibold">
+                {isDedicated ? "Нужен один IP для нескольких устройств?" : "Проверка и настройка DNS Перевала"}
+              </h2>
+              {isDedicated ? (
+                <p className="mt-4 text-mute">
+                  В Перевале Dedicated вы выбираете страну сервера и подключаете устройства через персональные профили.
+                </p>
+              ) : service && (
+                <p className="mt-4 text-mute">
+                  Сервис «{service.shortName}» входит в {service.tier === "free" ? "бесплатный каталог Перевала" : "каталог Перевала Pro"}.
+                  {" "}В карточке сервиса есть список доменов и инструкции для устройств.
+                </p>
+              )}
+              <div className="mt-4 flex flex-wrap items-center gap-4">
+                {isDedicated
+                  ? <DedicatedLink source={"blog/" + slug}>Посмотреть Dedicated</DedicatedLink>
+                  : <Link className="btn-primary" href="/check">Проверить DNS в браузере</Link>}
+                {service
+                  ? <Link href={"/services/" + service.slug}>{service.shortName} · Настройка Smart DNS</Link>
+                  : <Link href={"/setup/" + post.device}>Настройка DNS на {post.topic}</Link>}
               </div>
             </div>
           </div>
         </div>
       </article>
-      <h2 className="mt-16 mb-5 text-2xl font-semibold">Другие ИИ-агенты</h2>
+      <h2 className="mt-16 mb-5 text-2xl font-semibold">По теме</h2>
       <div className="grid gap-5 md:grid-cols-2">
-        {posts
-          .filter((p) => p.slug !== slug)
-          .slice(0, 2)
-          .map((p) => (
-            <PostCard key={p.slug} post={p} />
-          ))}
+        {post.related.map((slug) => {
+          const related = postBySlug(slug);
+          return related && <PostCard key={slug} post={related} />;
+        })}
       </div>
       <JsonLd
         data={[
           {
             "@context": "https://schema.org",
-            "@type": "Article",
+            "@type": "BlogPosting",
+            inLanguage: "ru",
+            url,
             headline: title,
             description,
             datePublished: published,
@@ -116,6 +134,7 @@ export default async function Article({ params }: Props) {
             mainEntityOfPage: url,
             image: new URL(OG_IMAGE.url, SITE.origin).href,
             author: { "@type": "Organization", name: SITE.name, url: SITE.origin },
+            publisher: { "@type": "Organization", name: SITE.name, url: SITE.origin },
           },
           {
             "@context": "https://schema.org",

@@ -1,4 +1,5 @@
-import { posts } from "@/content/blog";
+import { dedicatedPosts, posts } from "@/content/blog";
+import { PostCard } from "@/components/PostCard";
 import { DedicatedLink } from "@/components/dedicated/DedicatedLink";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -44,7 +45,8 @@ export default async function ServiceSeoPage({ params }: { params: Promise<{ slu
   if (!entry) notFound();
 
   const { name, free, pro } = SITE;
-  const post = posts.find(p => p.service === slug);
+  const servicePosts = posts.filter((post) => post.service === slug);
+  const hasDedicated = servicePosts.some((post) => dedicatedPosts.includes(post));
   const isFree = entry.tier === "free";
 
   const setupTabs = isFree
@@ -325,12 +327,12 @@ export default async function ServiceSeoPage({ params }: { params: Promise<{ slu
         </Section>
       ) : null}
 
-      {post && (
-        <Section id="dedicated" eyebrow="Персональный сервер" title={post.title} lead={post.description}>
-          <div className="flex flex-wrap gap-3">
-            <Link href={"/blog/" + post.slug} className="btn-secondary">Читать статью</Link>
-            <DedicatedLink source={"services/" + slug}>Свой IP с Dedicated</DedicatedLink>
+      {servicePosts.length > 0 && (
+        <Section id={hasDedicated ? "dedicated" : "blog"} eyebrow="Блог Перевала" title="Материалы по теме">
+          <div className="grid gap-4 md:grid-cols-2">
+            {servicePosts.map((post) => <PostCard key={post.slug} post={post} featured={servicePosts.length === 1} />)}
           </div>
+          {hasDedicated && <DedicatedLink className="btn-secondary mt-5" source={"services/" + slug}>Свой IP с Dedicated</DedicatedLink>}
         </Section>
       )}
       <Faq items={entry.faq} title={`Частые вопросы о доступе к ${entry.shortName}`} />

@@ -2,7 +2,8 @@ import type { Post } from ".";
 
 export default {
   slug: "claude-code-static-ip",
-  agent: "Claude Code",
+  related: ["claude-limit-soobshcheniy", "codex-static-ip"],
+  topic: "Claude Code",
   service: "claude",
   title: "Зачем нужен постоянный IP для Claude и Claude Code",
   description:

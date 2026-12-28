@@ -2,7 +2,8 @@ import type { Post } from ".";
 
 export default {
   slug: "codex-static-ip",
-  agent: "Codex",
+  related: ["chatgpt-ne-rabotaet", "claude-code-static-ip"],
+  topic: "Codex",
   service: "chatgpt",
   title: "Выделенный IP для ChatGPT и OpenAI Codex",
   description:

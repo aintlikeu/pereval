@@ -11,7 +11,7 @@ import { Faq } from "@/components/Faq";
 import { MountainPassBackdrop } from "@/components/MountainPassBackdrop";
 import { Badge, Section } from "@/components/Section";
 import { PostCard } from "@/components/PostCard";
-import { claude, posts } from "@/content/blog";
+import { claude, dedicatedPosts } from "@/content/blog";
 import { DEDICATED_FAQ } from "@/content/faq";
 import { SITE } from "@/content/site";
 import { pageOpenGraph } from "@/lib/metadata";
@@ -31,7 +31,7 @@ export default async function DedicatedPage() {
   const email = session?.user?.email;
   const sales = familySalesOpen(email);
   const { limits } = family;
-  const others = posts.filter((post) => post !== claude);
+  const others = dedicatedPosts.filter((post) => post !== claude);
   return (
     <>
       <section className="hero-pass" aria-labelledby="ded-h">
@@ -46,13 +46,13 @@ export default async function DedicatedPage() {
             выбираете, кто пользуется сервером, а мы его обслуживаем.
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            {posts.map((p) => (
+            {dedicatedPosts.map((p) => (
               <Link
                 key={p.slug}
                 href={"/blog/" + p.slug}
                 className="rounded-full border border-line bg-panel px-3 py-1 text-sm text-ink hover:border-accent"
               >
-                {p.agent}
+                {p.topic}
               </Link>
             ))}
           </div>
