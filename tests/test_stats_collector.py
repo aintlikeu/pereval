@@ -1,8 +1,11 @@
+import gzip
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
@@ -126,6 +129,79 @@ class StatsCollectorRoleOutputTest(unittest.TestCase):
         self.assertIsNotNone(payload)
         self.assertTrue(node_out.is_file())
         self.assertTrue(out_path.is_file())
+
+    def test_delta_matches_full_after_late_events_rollover_and_missed_polls(self):
+        node = self.tmp / "node-stats.json"
+        worker = stats_collector.StatsCollector(self.service_map, None, None,
+                                               node_output_path=node, role="worker")
+        worker._apply_cluster_config({"free_domains": ["free.example"]})
+        start = self.ts // 3600 * 3600 + 3590
+        worker.record_event("192.0.2.1", start - 3540, "claude.ai", 10, 0, now=start)
+        worker.record_event("192.0.2.1", start, "claude.ai", 20, 1, now=start)
+        base = worker.write_node_snapshot(start)
+        for i in range(1, 8):
+            now = start + i * 5
+            if i == 2:
+                worker.record_event("192.0.2.2", start, "claude.ai", 8, 3, now=now)
+            if i == 3:
+                worker.record_event("192.0.2.2", now, "claude.ai", 7, 0, now=now)
+            worker.prune(now)
+            worker.write_node_snapshot(now)
+            full = json.loads(node.read_text())
+            delta = json.loads((self.tmp / "node-stats-delta.json").read_text())
+            if i == 3:
+                merged = stats_collector.apply_delta(base, delta)
+                self.assertEqual(full, merged)
+                self.assertEqual(full, stats_collector.apply_delta(merged, delta))
+            if i == 4:
+                with self.assertRaises(ValueError):
+                    stats_collector.apply_delta(base, delta)
+            if i >= 4:
+                merged = stats_collector.apply_delta(merged, delta)
+                self.assertEqual(full, merged)
+        self.assertEqual(delta["hour_buckets"], [])
+        self.assertEqual(delta["minute_buckets"], [])
+        with self.assertRaises(ValueError):
+            stats_collector.apply_delta(merged, dict(delta, epoch="other"))
+
+    def test_incremental_poll_gzip_full_resync_and_legacy_fallback(self):
+        primary = stats_collector.StatsCollector(self.service_map, None, None, role="primary")
+        self.addCleanup(primary.close)
+        primary._apply_cluster_config({"workers": ["192.0.2.2"]})
+        publisher = stats_collector.SnapshotPublisher()
+        full = primary.build_node_snapshot(self.ts)
+        publisher.prepare(full)
+        primary.active_connections = 25
+        updated = primary.build_node_snapshot(self.ts + 5)
+        delta = publisher.prepare(updated)
+        legacy = primary.build_node_snapshot(self.ts + 1000)
+        def response(data, compress=True):
+            raw = json.dumps(data).encode()
+            stream = io.BytesIO(gzip.compress(raw) if compress else raw)
+            stream.status = 200
+            stream.headers = {"Content-Encoding": "gzip"} if compress else {}
+            return stream
+
+        with mock.patch("urllib.request.urlopen", side_effect=[
+            response(full), response(delta), response(dict(delta, epoch="new")),
+            response(updated), response(legacy, False), response(legacy, False),
+            TimeoutError(), TimeoutError(),
+        ]) as fetch:
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts), [full])
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts + 5), [updated])
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts + 10), [updated])
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts + 910), [legacy])
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts + 915), [legacy])
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts + 920), [dict(legacy, active_connections=0)])
+            self.assertEqual(primary.fetch_worker_snapshots(self.ts + 980), [])
+            requests = [c.args[0] for c in fetch.call_args_list]
+            self.assertTrue(all(r.get_header("Accept-encoding") == "gzip" for r in requests))
+            self.assertEqual([i for i, r in enumerate(requests) if "-delta" in r.full_url], [1, 2])
+
+        with mock.patch.object(stats_collector, "MAX_SNAPSHOT_BYTES", 128), mock.patch(
+                "urllib.request.urlopen", return_value=response({"many": "x"*512})):
+            with self.assertRaisesRegex(ValueError, "decompressed"):
+                primary._read_snapshot("http://example.test/node-stats.json")
 
     def test_decode_proc_ip_ipv6_canonical(self):
         # ::1 в /proc/net/tcp6 (4 little-endian uint32: 0, 0, 0, 0x01000000 -> 00000000000000000000000001000000)

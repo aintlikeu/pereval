@@ -9,7 +9,9 @@ via service-map.json, and atomically writes /var/www/geoblock/stats.json every 5
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -17,6 +19,7 @@ import re
 import signal
 import struct
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime
@@ -24,6 +27,63 @@ from pathlib import Path
 
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_BUCKET_SERVICES = 2000
+FULL_SYNC_INTERVAL = 15 * 60
+DELTA_WINDOW = 3  # overlap updates so a missed poll doesn't require a full sync
+BUCKET_FIELDS = ("minute_buckets", "hour_buckets")
+
+
+def write_snapshot(path: Path, snapshot: dict):
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n",
+                   encoding="utf-8")
+    tmp.replace(path)
+
+
+class SnapshotPublisher:
+    """Publish replacement buckets, including late log entries in closed periods."""
+
+    def __init__(self):
+        self.epoch = os.urandom(12).hex()
+        self.sequence = 0
+        self.previous = {}
+        self.changed = {}
+
+    def prepare(self, snapshot: dict) -> dict:
+        self.sequence += 1
+        snapshot["epoch"] = self.epoch
+        snapshot["sequence"] = self.sequence
+        delta = dict(snapshot)
+        delta["retained"] = {}
+        for field in BUCKET_FIELDS:
+            previous = self.previous.get(field, {})
+            current = {b["ts"]: b for b in snapshot[field]}
+            # Replace complete buckets, never add counters from two versions.
+            # Sequence 1 is always fetched in full on startup / epoch change.
+            changed = {ts: self.sequence if self.sequence > 1 and previous.get(ts) != bucket
+                       else self.changed.get(field, {}).get(ts, 0) for ts, bucket in current.items()}
+            delta[field] = [b for ts, b in current.items()
+                            if changed[ts] and self.sequence - changed[ts] < DELTA_WINDOW]
+            delta["retained"][field] = list(current)
+            self.previous[field] = current
+            self.changed[field] = changed
+        return delta
+
+
+def apply_delta(previous: dict, delta: dict) -> dict:
+    if (delta["epoch"] != previous["epoch"] or
+            not 0 <= delta["sequence"] - previous["sequence"] <= DELTA_WINDOW):
+        raise ValueError("worker restarted or missed too many snapshots")
+    result = dict(delta)
+    retained = result.pop("retained")
+    for field in BUCKET_FIELDS:
+        buckets = {b["ts"]: b for b in previous[field]}
+        buckets.update((b["ts"], b) for b in delta[field])
+        keys = retained[field]
+        if len(keys) > 128 or len(set(keys)) != len(keys):
+            raise ValueError("invalid bucket list")
+        result[field] = [buckets[ts] for ts in keys]
+    return result
+
 
 # log_format sni '$remote_addr [$time_local] sni="$ssl_preread_server_name" '
 #                'up=$upstream_addr status=$status '
@@ -420,6 +480,8 @@ class StatsCollector:
             for pool in cfg.get("pools") or {} if zone
         }
         self.cluster_primary_ip = primary_ip
+        # Only Free workers expose the delta endpoint in nginx.
+        self.publisher = SnapshotPublisher() if self.role == "worker" and cfg.get("free_domains") else None
 
         ignored = {"127.0.0.1", "::1"}
         if primary_ip:
@@ -881,30 +943,48 @@ class StatsCollector:
             return f"http://{worker['clean_ip']}:{worker['stats_port']}/node-stats.json"
         return f"http://{raw_ip}/node-stats.json"
 
-    def _fetch_single_worker_snapshot(self, worker: dict) -> tuple:
-        w_key = str(worker.get("ip") or worker.get("clean_ip") or "")
-        url = self._worker_stats_url(worker)
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "pereval-stats/1.0",
-                "Accept": "application/json",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.worker_timeout) as resp:
-                if getattr(resp, "status", 200) != 200:
-                    return (w_key, None)
-                raw = resp.read(MAX_SNAPSHOT_BYTES + 1)
+    def _read_snapshot(self, url: str) -> dict:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "pereval-stats/2.0",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        })
+        with urllib.request.urlopen(req, timeout=self.worker_timeout) as resp:
+            if resp.status != 200:
+                raise ValueError("unexpected snapshot status")
+            raw = resp.read(MAX_SNAPSHOT_BYTES + 1)
+            if len(raw) > MAX_SNAPSHOT_BYTES:
+                raise ValueError("oversized snapshot")
+            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                    raw = stream.read(MAX_SNAPSHOT_BYTES + 1)
                 if len(raw) > MAX_SNAPSHOT_BYTES:
-                    return (w_key, None)
-                body = raw.decode("utf-8", errors="replace")
-            data = json.loads(body)
-            if isinstance(data, dict):
-                return (w_key, data)
+                    raise ValueError("oversized decompressed snapshot")
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or not isinstance(data.get("recent_5m_users"), dict)
+                or not all(isinstance(data.get(k), list) for k in BUCKET_FIELDS)):
+            raise ValueError("invalid snapshot")
+        return data
+
+    def _fetch_single_worker_snapshot(self, worker: dict, now: int) -> tuple:
+        key = str(worker.get("ip") or worker.get("clean_ip") or "")
+        url = self._worker_stats_url(worker)
+        cached = self.worker_snapshot_cache.get(key)
+        if (cached and now - cached["full_at"] < FULL_SYNC_INTERVAL
+                and "epoch" in cached["data"] and url.endswith("/node-stats.json")):
+            try:
+                delta = self._read_snapshot(url.removesuffix(".json") + "-delta.json")
+                if delta["sequence"] == cached["data"]["sequence"] and now - cached["advanced_at"] > 15:
+                    raise ValueError("stale delta")
+                return key, apply_delta(cached["data"], delta), cached["full_at"]
+            except Exception:
+                # Full resync on gaps, restarts or mixed-version deployments.
+                pass
+        try:
+            return key, self._read_snapshot(url), now
         except Exception:
-            pass
-        return (w_key, None)
+            # A broken HTTP connection or corrupt gzip must not stop other workers.
+            return key, None, None
 
     def close(self):
         if self.sni_tailer is not None:
@@ -925,13 +1005,17 @@ class StatsCollector:
         workers = list(self.cluster_workers)
         if self._worker_pool is None:
             self._worker_pool = ThreadPoolExecutor(max_workers=16)
-        results = list(self._worker_pool.map(self._fetch_single_worker_snapshot, workers))
+        results = list(self._worker_pool.map(lambda w: self._fetch_single_worker_snapshot(w, now), workers))
 
         snapshots = []
-        for w_key, data in results:
+        for w_key, data, full_at in results:
             if data is not None:
+                last = self.worker_snapshot_cache.get(w_key)
+                advanced = full_at == now or not last or data.get("sequence") != last["data"].get("sequence")
                 self.worker_snapshot_cache[w_key] = {
                     "fetched_at": now,
+                    "advanced_at": now if advanced else last["advanced_at"],
+                    "full_at": full_at,
                     "data": data,
                 }
                 snapshots.append(data)
@@ -1145,12 +1229,10 @@ class StatsCollector:
         snapshot = self.build_node_snapshot(now=now)
         try:
             self.node_output_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.node_output_path.parent / f".{self.node_output_path.name}.tmp"
-            tmp_path.write_text(
-                json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n",
-                encoding="utf-8",
-            )
-            tmp_path.replace(self.node_output_path)
+            delta = self.publisher.prepare(snapshot) if self.publisher else None
+            write_snapshot(self.node_output_path, snapshot)
+            if delta is not None:
+                write_snapshot(self.node_output_path.with_name("node-stats-delta.json"), delta)
         except Exception as exc:
             print(f"[pereval-stats] warning: could not write node snapshot {self.node_output_path}: {exc}", file=sys.stderr)
         return snapshot
@@ -1162,12 +1244,7 @@ class StatsCollector:
             return None
         payload = self.build_payload(now=now)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.output_path.parent / f".{self.output_path.name}.tmp"
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.output_path)
+        write_snapshot(self.output_path, payload)
         return payload
 
 
@@ -1266,20 +1343,20 @@ def main(argv=None) -> int:
         collector.close()
         return 0
 
-    stop_requested = False
+    stop_requested = threading.Event()
 
     def handle_signal(signum, _frame):
-        nonlocal stop_requested
-        stop_requested = True
+        stop_requested.set()
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
     last_state_save = time.time()
-    while not stop_requested:
-        time.sleep(max(0.5, args.interval))
-        if stop_requested:
-            break
+    # Include collection, downloads and aggregation in the five-second period.
+    interval = max(0.5, args.interval)
+    deadline = time.monotonic() + interval
+    while not stop_requested.wait(max(0.1, deadline - time.monotonic())):
+        deadline = time.monotonic() + interval
         tick_now = int(time.time())
         collector.tick(now=tick_now)
         collector.write_output(now=tick_now)
