@@ -36,6 +36,7 @@ LIB_FILES=("$SRC_DIR/poolrouting.py" "$SRC_DIR/dnscommon.py")
 FREE_FILES=(
 	"$BUILD_DIR/cache-dnsmasq.conf"
 	"$BUILD_DIR/nginx.conf"
+	"$BUILD_DIR/free-worker-nginx.conf"
 	"$BUILD_DIR/nginx-sni-allow.map"
 	"$BUILD_DIR/nginx-host-allow.map"
 	"$BUILD_DIR/nginx-workers-stream.conf"
@@ -603,7 +604,7 @@ fi
 mkdir -p "$BACKUP" "$MAP_DIR" "$SSL_DIR" "$WEB_DIR/.well-known/acme-challenge" "$STATS_STATE_DIR" "$LIB_DIR" /etc/sysctl.d
 
 # --- всё ли доехало -------------------------------------------------------
-for f in cache-dnsmasq.conf nginx.conf nginx-sni-allow.map nginx-host-allow.map nginx-workers-stream.conf nginx-workers-http.conf service-map.json cluster-nodes.json free-policy-map.json stats_collector.py pro_dns.py healthcheck.py poolrouting.py dnscommon.py cert_sync.py; do
+for f in cache-dnsmasq.conf nginx.conf free-worker-nginx.conf nginx-sni-allow.map nginx-host-allow.map nginx-workers-stream.conf nginx-workers-http.conf service-map.json cluster-nodes.json free-policy-map.json stats_collector.py pro_dns.py healthcheck.py poolrouting.py dnscommon.py cert_sync.py; do
 	[[ -s "$STAGE/$f" ]] || fail "файл $f не доехал или пустой — передача оборвалась"
 done
 say "файлы получены (роль узла: $NODE_ROLE)"
@@ -790,7 +791,11 @@ if [[ -f $OLD_DNSMASQ_BASE ]]; then
 	rm -f "$OLD_DNSMASQ_BASE"
 	say "убрал устаревший $OLD_DNSMASQ_BASE (копия в бэкапе)"
 fi
-install -m 0644 "$STAGE/nginx.conf"                      "$NGINX_DST"
+if [[ $NODE_ROLE == "worker" ]]; then
+	install -m 0644 "$STAGE/free-worker-nginx.conf" "$NGINX_DST"
+else
+	install -m 0644 "$STAGE/nginx.conf" "$NGINX_DST"
+fi
 
 # --- вывод из эксплуатации устаревших pereval-healthcheck и pereval-doh ----
 # healthcheck воркеров и обновление nginx-workers-*.conf теперь встроены в pereval-free-dns.service.
@@ -1692,7 +1697,9 @@ DRYPRE
 			return 0
 		fi
 		printf '    %-34s -> %s\n' "$BUILD_DIR/cache-dnsmasq.conf" "/etc/dnsmasq.conf (локальный кеш 127.0.0.1:53)"
-		printf '    %-34s -> %s\n' "$BUILD_DIR/nginx.conf" "/etc/nginx/nginx.conf"
+		local free_nginx=nginx.conf
+		[[ $node_role == "worker" ]] && free_nginx=free-worker-nginx.conf
+		printf '    %-34s -> %s\n' "$BUILD_DIR/$free_nginx" "/etc/nginx/nginx.conf"
 		for m in nginx-sni-allow.map nginx-host-allow.map nginx-workers-stream.conf nginx-workers-http.conf service-map.json cluster-nodes.json free-policy-map.json; do
 			printf '    %-34s -> %s\n' "$BUILD_DIR/$m" "/etc/nginx/geoblock/$m"
 		done

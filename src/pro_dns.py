@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -80,6 +81,8 @@ POLICY_API = "/api/internal/v1/policy"
 ACTIVITY_API = "/api/internal/v1/dns/activity"
 NGINX_WORKERS_HEADER = "# Обновлено автоматически pereval-free-dns (pro_dns.py)"
 NGINX_RELOAD_TIMEOUT = 10.0
+NGINX_RECOVERY_SECONDS = 120
+NGINX_RETURN_BATCH_SECONDS = 15
 
 # Решения по запросу (ключи счётчиков)
 D_SERVFAIL = "servfail"
@@ -985,6 +988,8 @@ class ProDnsServer:
         self.tracker = ActivityTracker(salt_seed, max_ips_per_day=args.max_ips_per_day)
 
         self.health = WorkerHealth(args.fail_threshold, args.rise_threshold)
+        self._nginx_recovery = {}  # Free only: IP -> monotonic deadline, None while DOWN
+        self._nginx_sync_lock = None
         self.healthy_by_pool = OrderedDict()
         self.all_worker_ips = []
         self.fail_open = False
@@ -1018,6 +1023,25 @@ class ProDnsServer:
                 return [w for w in self.policy.workers if w.get("ip") in self.policy_map.mirrors]
             return self.policy.workers
         return self.policy_map.workers
+
+    def _update_nginx_recovery(self, now: float):
+        """Keep flapping workers out of Free nginx without delaying DNS failover."""
+        pending = {}
+        for ip in self.all_worker_ips:
+            if not self.health.is_healthy(ip):
+                pending[ip] = None
+            elif ip in self._nginx_recovery:
+                deadline = self._nginx_recovery[ip]
+                if self.health.states[ip]["fails"]:
+                    # A single failed probe during probation resets the stable period.
+                    pending[ip] = None
+                elif deadline is None:
+                    # Round up so nearby recoveries share one nginx reload.
+                    batch = NGINX_RETURN_BATCH_SECONDS
+                    pending[ip] = math.ceil((now + NGINX_RECOVERY_SECONDS) / batch) * batch
+                elif now < deadline:
+                    pending[ip] = deadline
+        self._nginx_recovery = pending
 
     def recompute_routing(self):
         """Пересчитывает healthy_by_pool, веса, лимиты max_clients и список всех IP воркеров."""
@@ -1062,6 +1086,8 @@ class ProDnsServer:
                 ))
 
         self.health.forget_missing(set(self.all_worker_ips))
+        if self.tier == "free":
+            self._update_nginx_recovery(time.monotonic())
         healthy = [w for w in workers if self.route_healthy(w["ip"])]
         self.fail_open = bool(workers and not healthy and self.tier == "free" and self.policy_map.primary)
         extra_ips = (
@@ -1794,7 +1820,9 @@ class ProDnsServer:
         if self.fail_open or not workers:
             healthy_workers = []
         else:
-            healthy_workers = [w for w in workers if self.health.is_healthy(str(w.get("ip")))]
+            pending = self._nginx_recovery
+            healthy_workers = [w for w in workers
+                               if self.health.is_healthy(w["ip"]) and w["ip"] not in pending]
         healthy_by_pool = poolrouting.workers_by_pool(healthy_workers, pools)
         weights = {str(w.get("ip")): max(1, int(w.get("weight") or 1)) for w in healthy_workers}
         stream_content = poolrouting.render_stream_workers(
@@ -1844,8 +1872,10 @@ class ProDnsServer:
                 )
                 if rel_res.returncode != 0:
                     log("warning: systemctl reload nginx failed: %s" % (rel_res.stderr or rel_res.stdout).strip())
+                    return False
             except Exception as exc:
                 log("warning: systemctl reload nginx exception: %s" % exc)
+                return False
         return True
 
     def sync_nginx_workers_sync(self, reload_nginx: bool = True) -> bool:
@@ -1891,7 +1921,11 @@ class ProDnsServer:
         if not (getattr(self.args, "nginx_stream_out", "") or getattr(self.args, "nginx_http_out", "")):
             return False
         try:
-            return await asyncio.to_thread(self.sync_nginx_workers_sync, reload_nginx)
+            # A SIGHUP and a health cycle can request the same change concurrently.
+            if self._nginx_sync_lock is None:
+                self._nginx_sync_lock = asyncio.Lock()
+            async with self._nginx_sync_lock:
+                return await asyncio.to_thread(self.sync_nginx_workers_sync, reload_nginx)
         except Exception as exc:
             log("warning: cannot sync nginx worker configs: %s" % exc)
             return False

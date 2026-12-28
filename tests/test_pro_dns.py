@@ -1991,13 +1991,21 @@ class NginxFailoverSyncTests(unittest.TestCase):
                 self.assertNotIn(W2, s_txt)
                 self.assertNotIn("153.80.200.170", s_txt)
 
-                # 5. Восстановление W1 и W2 (гистерезис 2/2) -> оба возвращаются, reload = 4
+                # 5. DNS возвращает ноды после 2 проб, nginx ждёт стабильности.
                 worker_status[W1] = True
                 worker_status[W2] = True
                 await srv.health_cycle()
                 self.assertEqual(len(reload_calls), 3)
                 await srv.health_cycle()
                 self.assertFalse(srv.fail_open)
+                self.assertIn(W1, srv.healthy_by_pool["ai"])
+                self.assertIn(W2, srv.healthy_by_pool["ai"])
+                self.assertEqual(len(reload_calls), 3)
+                self.assertNotIn(W1, stream_out.read_text())
+                self.assertNotIn(W2, http_out.read_text())
+                with patch("pro_dns.time", wraps=time) as clock:
+                    clock.monotonic.return_value = time.monotonic() + 136
+                    await srv.health_cycle()
                 self.assertEqual(len(reload_calls), 4)
                 s_txt = stream_out.read_text(encoding="utf-8")
                 self.assertIn(W1, s_txt)
@@ -2007,6 +2015,41 @@ class NginxFailoverSyncTests(unittest.TestCase):
         finally:
             pro_dns.healthcheck.probe_tls_sni = orig_tls
             pro_dns.healthcheck.probe_http_healthz = orig_http
+
+    def test_nginx_batches_recovery_and_resets_on_a_single_missed_probe(self):
+        pm = _write_json(Path(self.tmp) / "free.json", self._free_pm())
+        srv = pro_dns.build_server(pro_dns.parse_args([
+            "--tier", "free", "--policy-map", pm, "--policy-cache", "",
+            "--health-out", "", "--listen-ip", "", "--doh-listen", "",
+        ]))
+
+        def probe(t, ip, ok):
+            srv.health.update(ip, ip, ok, 1, None, t, fail_threshold=2, rise_threshold=1)
+            with patch("pro_dns.time", wraps=time) as clock:
+                clock.monotonic.return_value = t
+                srv.recompute_routing()
+            for config in srv._render_nginx_worker_configs():
+                self.assertEqual(ip in config, srv.health.is_healthy(ip) and ip not in srv._nginx_recovery)
+
+        for ip in (W1, W2):
+            probe(1, ip, False)
+            self.assertNotIn(ip, srv._nginx_recovery)
+            probe(6, ip, False)
+            self.assertIn(ip, srv._nginx_recovery)
+            probe(10, ip, True)
+        probe(20, W1, False)
+        self.assertIn(W1, srv.healthy_by_pool["ai"])
+        probe(21, W1, True)
+        probe(22, W2, False)
+        probe(24, W2, True)
+        self.assertEqual(srv._nginx_recovery, {W1: 150, W2: 150})
+        probe(149, W1, True)
+        self.assertEqual(len(srv._nginx_recovery), 2)
+        probe(150, W1, True)
+        self.assertFalse(srv._nginx_recovery)
+        for config in srv._render_nginx_worker_configs():
+            self.assertIn(W1, config)
+            self.assertIn(W2, config)
 
     def test_sync_nginx_workers_rolls_back_on_nginx_test_failure(self):
         pm_path = _write_json(Path(self.tmp) / "free-pm-rb.json", self._free_pm())

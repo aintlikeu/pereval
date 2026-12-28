@@ -315,6 +315,10 @@ class BuildConsistencyTests(unittest.TestCase):
         self.assertTrue(check_dom.startswith("check."))
 
         nginx_conf = (self.build / "nginx.conf").read_text(encoding="utf-8")
+        self.assertIn("worker_shutdown_timeout 120s;", nginx_conf)
+        worker_conf = (self.build / "free-worker-nginx.conf").read_text(encoding="utf-8")
+        self.assertEqual(worker_conf, nginx_conf.replace("worker_shutdown_timeout 120s;",
+                                                        "worker_shutdown_timeout 300s;"))
         self.assertIn(check_dom, nginx_conf)
         self.assertIn('"tier":"free"', nginx_conf)
 

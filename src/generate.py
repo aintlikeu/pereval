@@ -1473,6 +1473,7 @@ def build_values(doc, ip, source):
         "free_domain": domain,
         "free_domains": " ".join(fdomains),
         "free_server_names": " ".join(fdomains),
+        "worker_shutdown_timeout": "120s",
         "free_sni_targets": "\n".join("        %-32s 127.0.0.1:8443;" % d for d in fdomains),
         "certbot_domains": " ".join("-d '%s'" % d for d in cert_domains(doc)),
         "cert_domains": " ".join(cert_domains(doc)),
@@ -1650,6 +1651,8 @@ def main(argv=None):
     try:
         values = build_values(doc, ip, src.name)
         rendered = [(out_name, render(tpl_dir, tpl_name, values)) for tpl_name, out_name, _ in TEMPLATES]
+        rendered.append(("free-worker-nginx.conf", render(
+            tpl_dir, "nginx/nginx.conf", dict(values, worker_shutdown_timeout="300s"))))
         rendered.append(("service-map.json", values["service_map_json"]))
         rendered.append(("cluster-nodes.json", values["cluster_nodes_json"]))
         rendered.append(("free-policy-map.json", free_policy_map_json(doc, ip)))
