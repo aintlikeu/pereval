@@ -10,6 +10,14 @@ const osItem = "ubuntu-24.04";
 // Provider payloads and arbitrary fetch errors can contain credentials.
 export class NetGridError extends Error {}
 const id = z.union([z.number().int().positive(), z.string().regex(/^[a-zA-Z0-9_-]+$/)]).transform(String);
+// The live API queues a restart and returns a signed task number (often negative).
+// It rejects the documented /power/reboot with HTTP 400 "Unknown action".
+const restartReceipt = z.object({
+  action: z.literal("restart"),
+  item_id: id,
+  task: z.number().int().refine(n => n !== 0),
+  ok: z.literal(true).optional(),
+});
 const cents = z.coerce
   .number()
   .nonnegative()
@@ -182,14 +190,16 @@ export class NetGrid {
     z.object({ ok: z.literal(true) }).parse(result);
   }
   async reboot(value: string) {
-    const path = "/vps/" + id.parse(value) + "/power/reboot";
+    const target = id.parse(value);
+    const path = "/vps/" + target + "/power/restart";
     const result = await this.api(path, "POST").catch((err: unknown) => {
       if (err instanceof NetGridError) throw err;
       if (err instanceof SyntaxError) throw new NetGridError("NetGrid вернул некорректный JSON");
       if (err instanceof Error && err.name === "TimeoutError") throw new NetGridError("Таймаут NetGrid (20 с)");
       throw new NetGridError("Ошибка запроса к NetGrid");
     });
-    if (result?.ok !== true || (result.action !== undefined && result.action !== "reboot"))
+    const receipt = restartReceipt.safeParse(result);
+    if (!receipt.success || receipt.data.item_id !== target)
       throw new NetGridError("NetGrid не подтвердил перезагрузку");
   }
 }

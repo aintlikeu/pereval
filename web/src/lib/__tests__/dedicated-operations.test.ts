@@ -90,31 +90,56 @@ async function fixture(test: (tx: postgres.TransactionSql) => Promise<void>) {
   }
 }
 
-it("sends a bodyless reboot, requires confirmation and only exposes safe diagnostics", async () => {
+it("queues a single NetGrid restart and validates the VM, action and signed task number", async () => {
   const before = { ...env() };
   try {
     Object.assign(env(), { NETGRID_CONTRACT_VERIFIED: "1", NETGRID_API_KEY: "fake" });
-    const request = vi.fn()
-      .mockResolvedValueOnce(Response.json({ ok: true, action: "reboot" }))
-      .mockResolvedValueOnce(Response.json({ ok: false }))
-      .mockResolvedValueOnce(Response.json({}))
-      .mockResolvedValueOnce(Response.json({ detail: "private" }, { status: 422 }))
-      .mockRejectedValueOnce(new DOMException("private", "TimeoutError"));
+    const receipt = { item_id: 111, action: "restart", panel_id: 42, task: -731 };
+    const request = vi.fn().mockResolvedValueOnce(Response.json(receipt));
     const provider = new NetGrid(request);
     await provider.reboot("111");
+    expect(request).toHaveBeenCalledWith(
+      "https://billing.netgrid.host/api/v1/ext/vps/111/power/restart",
+      expect.objectContaining({ method: "POST" }),
+    );
     expect(request.mock.calls[0]![1].body).toBeUndefined();
     expect(request.mock.calls[0]![1].headers).not.toHaveProperty("Content-Type");
-    await expect(provider.reboot("111")).rejects.toThrow("не подтвердил");
-    await expect(provider.reboot("111")).rejects.toThrow("не подтвердил");
-    await expect(provider.reboot("111")).rejects.toThrow(/^NetGrid HTTP 422$/);
+    const invalid = [{ ok: false }, { item_id: 112 }, { action: "stop" }, { task: undefined }, { task: 0 }];
+    for (const edit of invalid) {
+      request.mockResolvedValueOnce(Response.json({ ...receipt, ...edit }));
+      await expect(provider.reboot("111")).rejects.toThrow("не подтвердил");
+    }
+    request.mockResolvedValueOnce(Response.json({ detail: "Unknown action: reboot" }, { status: 400 }));
+    await expect(provider.reboot("111")).rejects.toThrow(/^NetGrid HTTP 400$/);
+    request.mockRejectedValueOnce(new DOMException("private", "TimeoutError"));
     await expect(provider.reboot("111")).rejects.toThrow(/^Таймаут NetGrid/);
-    expect(request).toHaveBeenCalledTimes(5);
+    expect(request).toHaveBeenCalledTimes(invalid.length + 3);
   } finally {
     Object.assign(env(), before);
   }
 });
 
 const integration = it.skipIf(!process.env.DEDICATED_TEST_DATABASE_URL);
+integration("finishes a reboot on the provider task receipt without a second dispatch", () =>
+  fixture(async (tx) => {
+    env().NETGRID_API_KEY = "fake";
+    const request = vi.fn().mockResolvedValueOnce(Response.json({
+      item_id: 111, action: "restart", panel_id: 42, task: -731,
+    }));
+    const provider = new NetGrid(request);
+    vi.spyOn(provider, "get").mockResolvedValue({
+      id: "111", hostname: "ops", ip: "1.1.1.1", status: "active", dc_id: 42, auto_renew: true,
+      monthly_price: 298, paid_until: new Date(Date.now() + 86400000).toISOString(),
+    });
+    await mutateDedicated(server, { action: "reboot" });
+    await runProvisioner(provider);
+    await runProvisioner(provider);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(await tx`select status, last_error from dedicated_operations where server_id=${server} and kind='reboot'`)
+      .toEqual([{ status: "succeeded", last_error: null }]);
+  }),
+);
+
 integration("queues one audited RU check for the displayed instance and shows its progress and report", () =>
   fixture(async (tx) => {
     const check = adminActionSchema.parse({ action: "dedicated.check", id: server, current: "live" });
